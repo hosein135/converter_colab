@@ -1,0 +1,77 @@
+name: Build xhe-aac-enc
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/xhe-aac-enc.yml
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config git ca-certificates
+
+      - name: Build the encoder
+        run: |
+          set -eux
+          git clone --depth 1 https://github.com/mstorsjo/fdk-aac.git /tmp/fdk-aac
+          cd /tmp/fdk-aac
+          ./autogen.sh
+          ./configure \
+            --enable-example \
+            --disable-shared \
+            --enable-static \
+            --prefix=/tmp/fdk-prefix \
+            CFLAGS="-O2" \
+            CXXFLAGS="-O2" \
+            LDFLAGS="-static-libstdc++ -static-libgcc"
+          make -j"$(nproc)"
+          make install
+          install -d "$GITHUB_WORKSPACE/dist"
+          install -m 755 /tmp/fdk-prefix/bin/xhe-aac-enc "$GITHUB_WORKSPACE/dist/xhe-aac-enc"
+          install -m 644 /tmp/fdk-aac/NOTICE "$GITHUB_WORKSPACE/dist/NOTICE"
+          file "$GITHUB_WORKSPACE/dist/xhe-aac-enc"
+          ldd "$GITHUB_WORKSPACE/dist/xhe-aac-enc"
+          if ldd "$GITHUB_WORKSPACE/dist/xhe-aac-enc" | grep -E 'libfdk|not found'; then
+            echo "The encoder still depends on a library that Colab will not have."
+            exit 1
+          fi
+
+      - name: Encode one second at 12 kbps
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import math, struct, wave
+          with wave.open("tone.wav", "w") as handle:
+              handle.setnchannels(1)
+              handle.setsampwidth(2)
+              handle.setframerate(48000)
+              frames = [
+                  struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / 48000)))
+                  for i in range(48000)
+              ]
+              handle.writeframes(b"".join(frames))
+          PY
+          "$GITHUB_WORKSPACE/dist/xhe-aac-enc" -l -24 -r 12000 tone.wav tone.loas
+          test -s tone.loas
+
+      - name: Publish the binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eux
+          if gh release view xhe-aac-enc >/dev/null 2>&1; then
+            gh release upload xhe-aac-enc dist/xhe-aac-enc dist/NOTICE --clobber
+          else
+            gh release create xhe-aac-enc dist/xhe-aac-enc dist/NOTICE \
+              --title "Prebuilt xhe-aac-enc" \
+              --notes "Linux x86_64 xHE-AAC encoder from mstorsjo/fdk-aac, built on Ubuntu 22.04. The notebook downloads this file instead of compiling."
+          fi
